@@ -1,10 +1,13 @@
 from __future__ import annotations
-import os
+
 import json
+import re
 import urllib.request
+
 from packaging import version
 
-PIPELINES_URL = 'https://gitlab.com/wireshark/wireshark/-/pipelines.json?scope=tags&page=1'
+PROJECT_API = 'https://gitlab.com/api/v4/projects/wireshark%2Fwireshark'
+RELEASE_TAG = re.compile(r'v[0-9]+\.[0-9]+\.[0-9]+')
 SH_TEMPLATE = """#!/bin/sh
 set -eu
 
@@ -39,27 +42,25 @@ def generate_shellscript(job_id: int, version_str: str, filepath: str) -> None:
     with open(filepath, 'w') as f:
         f.write(content)
 
+def fetch_api(path: str) -> list[dict]:
+    with urllib.request.urlopen(f'{PROJECT_API}/{path}', timeout=30) as response:
+        return json.load(response)
+
+
 def retrieve_jobid() -> tuple[int, str]:
-    has_test_stage = lambda pipeline: any(x.get('name') == 'test' for x in pipeline['details']['stages'])
+    pipelines = fetch_api('pipelines?scope=tags&status=success&per_page=100')
+    releases = [
+        (version.Version(pipeline['ref']), pipeline['id'])
+        for pipeline in pipelines
+        if RELEASE_TAG.fullmatch(pipeline['ref'])
+    ]
+    for release, pipeline_id in sorted(releases, reverse=True):
+        jobs = fetch_api(f'pipelines/{pipeline_id}/jobs?scope%5B%5D=success&per_page=100')
+        for job in jobs:
+            if job['name'] == 'Ubuntu APT Package' and job.get('artifacts_file'):
+                return job['id'], str(release)
 
-    req = urllib.request.Request(PIPELINES_URL)
-    with urllib.request.urlopen(req) as res:
-        pipelines = json.loads(res.read())
-    vers = [(x['id'], version.parse(x['ref']['name'])) for x in pipelines['pipelines'] if x['ref']['tag'] and x['ref']['name'].startswith('v') and not x['active'] and has_test_stage(x)]
-    vers = [x for x in vers if not x[1].is_prerelease]
-    pipeline_id, version_str = max(vers, key=lambda x: x[1])
-
-    artifacts_url = f'https://gitlab.com/wireshark/wireshark/-/pipelines/{pipeline_id}/downloadable_artifacts.json'
-    req = urllib.request.Request(artifacts_url)
-    with urllib.request.urlopen(req) as res:
-        artifacts = json.loads(res.read())
-    for x in artifacts['artifacts']:
-        if x['name'].startswith("Ubuntu APT Package:"):
-            job_id = x['path'].split('jobs/')[1].split('/')[0]
-            assert(job_id.isnumeric())
-            break
-
-    return (int(job_id), str(version_str))
+    raise RuntimeError('No Ubuntu APT package artifacts found in recent Wireshark release pipelines')
 
 if __name__ == '__main__':
     job_id, version_str = retrieve_jobid()
