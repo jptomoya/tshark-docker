@@ -3,11 +3,16 @@ from __future__ import annotations
 import json
 import re
 import urllib.request
+from pathlib import Path
 
 from packaging import version
 
 PROJECT_API = 'https://gitlab.com/api/v4/projects/wireshark%2Fwireshark'
 RELEASE_TAG = re.compile(r'v[0-9]+\.[0-9]+\.[0-9]+')
+TSHARK_PACKAGE = re.compile(
+    r'^[ \t]*wget[ \t]+\S*/tshark_([0-9]+\.[0-9]+\.[0-9]+)_amd64\.deb[ \t]*$',
+    re.MULTILINE,
+)
 SH_TEMPLATE = """#!/bin/sh
 set -eu
 
@@ -34,13 +39,26 @@ rm -rf "$dir_debs"
 """
 
 def generate_shellscript(job_id: int, version_str: str, filepath: str) -> None:
+    script_path = Path(filepath)
+    try:
+        current_script = script_path.read_text(encoding='utf-8')
+    except FileNotFoundError:
+        pass
+    else:
+        versions = TSHARK_PACKAGE.findall(current_script)
+        if len(versions) != 1:
+            raise RuntimeError(f'Cannot determine the current tshark version in {filepath}')
+        current_version = version.Version(versions[0])
+        if version.Version(version_str) < current_version:
+            print(f'Keeping tshark {current_version}: candidate {version_str} is older')
+            return
+
     content = SH_TEMPLATE.format(
         job_id=job_id,
         version_str=version_str,
     )
-    
-    with open(filepath, 'w') as f:
-        f.write(content)
+    script_path.write_text(content, encoding='utf-8')
+    print(f'Latest version of tshark: {version_str}')
 
 def fetch_api(path: str) -> list[dict]:
     with urllib.request.urlopen(f'{PROJECT_API}/{path}', timeout=30) as response:
@@ -64,6 +82,5 @@ def retrieve_jobid() -> tuple[int, str]:
 
 if __name__ == '__main__':
     job_id, version_str = retrieve_jobid()
-    print(f"Latest version of tshark: {version_str}")
     generate_shellscript(job_id, version_str, 'install-tshark.sh')
 
